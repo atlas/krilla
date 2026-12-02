@@ -1,7 +1,7 @@
 use std::num::NonZeroU32;
 
 use krilla::geom::Rect;
-use krilla::page::{NumberingStyle, PageLabel, PageSettings};
+use krilla::page::{GeoMeasure, NumberingStyle, PageLabel, PageSettings, Viewport};
 use krilla::Document;
 use krilla_macros::{snapshot, visreg};
 use tiny_skia_path::PathBuilder;
@@ -69,6 +69,26 @@ fn page_with_crop_bleeding_trim_art_boxes(d: &mut Document) {
         .with_art_box(Some(Rect::from_xywh(40.0, 40.0, 120.0, 120.0).unwrap()));
 
     let _ = d.start_page_with(page_settings);
+}
+
+#[snapshot(document, settings_7)]
+fn a_viewport_is_written_in_pdf_space(d: &mut Document) {
+    let viewport = Viewport {
+        bbox: Rect::from_xywh(20.0, 30.0, 160.0, 100.0).unwrap(),
+        name: "Map".to_string(),
+        measure: GeoMeasure {
+            wkt: "PROJCS[\"WGS 84 / UTM zone 32N\"]".to_string(),
+            epsg: Some(32632),
+            gpts: [[59.0, 10.0], [60.0, 10.0], [60.0, 11.0], [59.0, 11.0]],
+            lpts: [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+        },
+    };
+
+    d.start_page_with(
+        PageSettings::from_wh(200.0, 200.0)
+            .unwrap()
+            .with_viewports(vec![viewport]),
+    );
 }
 
 #[visreg(document)]

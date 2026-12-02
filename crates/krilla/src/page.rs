@@ -6,7 +6,7 @@ use std::ops::DerefMut;
 
 use pdf_writer::types::TabOrder;
 use pdf_writer::writers::NumberTree;
-use pdf_writer::{Chunk, Finish, Ref, TextStr};
+use pdf_writer::{Chunk, Dict, Finish, Name, Ref, Str, TextStr};
 
 use crate::chunk_container::ChunkContainer;
 use crate::configure::validate::VersionedFeature;
@@ -40,6 +40,8 @@ pub struct PageSettings {
     trim_box: Option<Rect>,
     /// The actual content boundaries
     art_box: Option<Rect>,
+    /// The viewports of the page.
+    viewports: Vec<Viewport>,
 }
 
 impl PageSettings {
@@ -158,6 +160,20 @@ impl PageSettings {
     pub(crate) fn art_box(&self) -> Option<Rect> {
         self.art_box
     }
+
+    /// Change the viewports.
+    ///
+    /// Viewports are regions of the page with their own measure, such as a map
+    /// with geospatial coordinates.
+    pub fn with_viewports(mut self, viewports: Vec<Viewport>) -> PageSettings {
+        self.viewports = viewports;
+        self
+    }
+
+    /// The current viewports.
+    pub(crate) fn viewports(&self) -> &[Viewport] {
+        &self.viewports
+    }
 }
 
 impl Default for PageSettings {
@@ -174,6 +190,7 @@ impl Default for PageSettings {
             bleed_box: None,
             trim_box: None,
             art_box: None,
+            viewports: Vec::new(),
         }
     }
 }
@@ -441,6 +458,14 @@ impl InternalPage {
             page.art_box(art_box.to_pdf_rect());
         }
 
+        if !self.page_settings.viewports().is_empty() {
+            let mut viewports = page.insert(Name(b"VP")).array();
+
+            for viewport in self.page_settings.viewports() {
+                viewport.serialize(viewports.push().dict(), transform_rect(viewport.bbox));
+            }
+        }
+
         if let Some(struct_parent) = self.struct_parent {
             page.struct_parents(struct_parent);
         }
@@ -502,6 +527,87 @@ impl InternalPage {
         chunk_container.streams.pages.push(self.stream_chunk);
 
         Ok(())
+    }
+}
+
+/// A region of a page with a geospatial measure, written to the page's `/VP` array.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Viewport {
+    /// The region of the viewport, with the origin at the top-left corner of the page.
+    pub bbox: Rect,
+    /// The name of the viewport.
+    pub name: String,
+    /// The measure that maps points in the viewport to geographic coordinates.
+    pub measure: GeoMeasure,
+}
+
+impl Viewport {
+    fn serialize(&self, mut dict: Dict, bbox: Rect) {
+        dict.pair(Name(b"Type"), Name(b"Viewport"));
+        dict.pair(Name(b"BBox"), bbox.to_pdf_rect());
+        dict.pair(Name(b"Name"), TextStr(&self.name));
+        self.measure.serialize(dict.insert(Name(b"Measure")).dict());
+        dict.finish();
+    }
+}
+
+/// A geospatial measure, which maps points in a viewport to geographic coordinates.
+///
+/// Numbers are written with single precision.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeoMeasure {
+    /// The coordinate reference system of the map, as OGC well-known text.
+    pub wkt: String,
+    /// The EPSG code of the coordinate reference system.
+    pub epsg: Option<u32>,
+    /// Four points as latitude and longitude in degrees.
+    pub gpts: [[f64; 2]; 4],
+    /// The same four points as fractions of the viewport's width and height,
+    /// with the origin at its bottom-left corner.
+    pub lpts: [[f64; 2]; 4],
+}
+
+impl GeoMeasure {
+    fn serialize(&self, mut dict: Dict) {
+        dict.pair(Name(b"Type"), Name(b"Measure"));
+        dict.pair(Name(b"Subtype"), Name(b"GEO"));
+        dict.insert(Name(b"Bounds"))
+            .array()
+            .items([0, 0, 0, 1, 1, 1, 1, 0]);
+
+        let mut gcs = dict.insert(Name(b"GCS")).dict();
+        gcs.pair(Name(b"Type"), self.gcs_type());
+
+        if let Some(epsg) = self.epsg.and_then(|e| i32::try_from(e).ok()) {
+            gcs.pair(Name(b"EPSG"), epsg);
+        }
+
+        gcs.pair(Name(b"WKT"), Str(self.wkt.as_bytes()));
+        gcs.finish();
+
+        dict.insert(Name(b"GPTS"))
+            .array()
+            .items(self.gpts.iter().flatten().map(|n| *n as f32));
+        dict.insert(Name(b"LPTS"))
+            .array()
+            .items(self.lpts.iter().flatten().map(|n| *n as f32));
+        dict.insert(Name(b"PDU"))
+            .array()
+            .items([Name(b"M"), Name(b"SQM"), Name(b"DEG")]);
+        dict.finish();
+    }
+
+    fn gcs_type(&self) -> Name<'static> {
+        let keyword = self.wkt.trim_start().split('[').next().unwrap_or_default();
+
+        if ["GEOGCS", "GEOGCRS", "GEOGRAPHICCRS"]
+            .iter()
+            .any(|k| keyword.trim_end().eq_ignore_ascii_case(k))
+        {
+            Name(b"GEOGCS")
+        } else {
+            Name(b"PROJCS")
+        }
     }
 }
 
