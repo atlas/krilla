@@ -1,5 +1,5 @@
 use krilla::geom::Size;
-use krilla::image::Image;
+use krilla::image::{EncodedImage, EncodedStream, Image, StreamFilter};
 use krilla::page::Page;
 use krilla::surface::Surface;
 use krilla::Document;
@@ -203,4 +203,30 @@ fn image_no_device_cs(page: &mut Page) {
     let image = load_png_image("rgb8.png");
     let size = Size::from_wh(image.size().0 as f32, image.size().1 as f32).unwrap();
     surface.draw_image(image, size);
+}
+
+#[snapshot(settings_7)]
+fn an_encoded_image_is_written_as_given(page: &mut Page) {
+    // A 2x2 RGB image and its alpha channel, each compressed with zlib.
+    let color = vec![
+        0x78, 0xda, 0xfb, 0xcf, 0xc0, 0xc0, 0xf0, 0x1f, 0x84, 0x81, 0x00, 0x00, 0x1d, 0xee, 0x05,
+        0xfb,
+    ];
+    let alpha = vec![
+        0x78, 0xda, 0xfb, 0xdf, 0xe0, 0xc0, 0x00, 0x00, 0x06, 0x00, 0x01, 0xc0,
+    ];
+    let image = Image::from_encoded(EncodedImage {
+        size: (2, 2),
+        color: EncodedStream {
+            filter: StreamFilter::Flate,
+            data: color.into(),
+        },
+        alpha: Some(EncodedStream {
+            filter: StreamFilter::Flate,
+            data: alpha.into(),
+        }),
+    })
+    .unwrap();
+    let mut surface = page.surface();
+    surface.draw_image(image, Size::from_wh(100.0, 100.0).unwrap());
 }

@@ -7,6 +7,7 @@
 //! - GIF
 //! - WEBP
 //! - Custom image formats via [`CustomImage`]
+//! - Pre-encoded image streams via [`EncodedImage`]
 
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
@@ -95,13 +96,14 @@ impl TryFrom<ColorSpace> for ImageColorspace {
 }
 
 struct SampledRepr {
-    color_channel: Vec<u8>,
-    alpha_channel: Option<Vec<u8>>,
+    color_channel: Data,
+    alpha_channel: Option<Data>,
     bits_per_component: BitsPerComponent,
 }
 
 struct JpegRepr {
     data: Data,
+    alpha_channel: Option<Data>,
     bits_per_component: BitsPerComponent,
     invert_cmyk: bool,
 }
@@ -118,6 +120,43 @@ impl Repr {
             Repr::Jpeg(j) => j.bits_per_component,
         }
     }
+
+    fn alpha_channel(&self) -> Option<&Data> {
+        match self {
+            Repr::Sampled(s) => s.alpha_channel.as_ref(),
+            Repr::Jpeg(j) => j.alpha_channel.as_ref(),
+        }
+    }
+}
+
+/// The filter that an [`EncodedStream`] is encoded with.
+#[derive(Debug, Hash, Eq, PartialEq, Copy, Clone)]
+pub enum StreamFilter {
+    /// Deflate-compressed samples, written with `/FlateDecode`.
+    Flate,
+    /// A JPEG image, written with `/DCTDecode`.
+    Dct,
+}
+
+/// Image data that is already encoded with a PDF stream filter.
+#[derive(Debug, Hash, Clone)]
+pub struct EncodedStream {
+    /// The filter the data is encoded with.
+    pub filter: StreamFilter,
+    /// The encoded data.
+    pub data: Data,
+}
+
+/// An image whose streams are already encoded and are written to the PDF as given.
+#[derive(Debug, Hash, Clone)]
+pub struct EncodedImage {
+    /// The width and height of the image in pixels.
+    pub size: (u32, u32),
+    /// The color samples, with 8-bit RGB components.
+    pub color: EncodedStream,
+    /// The alpha samples, with 8-bit gray components and encoded with
+    /// [`StreamFilter::Flate`].
+    pub alpha: Option<EncodedStream>,
 }
 
 /// A trait for custom images, which you can use if the
@@ -305,14 +344,74 @@ impl Image {
                 }
 
                 Ok(Repr::Sampled(SampledRepr {
-                    color_channel: deflate_encode(color_channel),
-                    alpha_channel: image.alpha_channel().map(deflate_encode),
+                    color_channel: deflate_encode(color_channel).into(),
+                    alpha_channel: image.alpha_channel().map(|a| deflate_encode(a).into()),
                     bits_per_component: image.bits_per_component(),
                 }))
             }),
             metadata,
             sip: hash,
             interpolate,
+        })))
+    }
+
+    /// Create a new image from streams that are already encoded.
+    ///
+    /// The streams are written to the PDF as given, without being decoded or
+    /// re-encoded. The color stream is treated like any other RGB image, so it
+    /// is written in the sRGB color space if device color spaces are not allowed.
+    /// The image is never interpolated.
+    pub fn from_encoded(image: EncodedImage) -> Result<Image, String> {
+        if image
+            .alpha
+            .as_ref()
+            .is_some_and(|a| a.filter != StreamFilter::Flate)
+        {
+            return Err("alpha stream must be flate-encoded".to_string());
+        }
+
+        if image.color.filter == StreamFilter::Dct {
+            let jpeg = jpeg_metadata(image.color.data.as_ref())?;
+
+            if jpeg.color_space != ImageColorspace::Rgb {
+                return Err("color stream must be an rgb image".to_string());
+            }
+
+            if jpeg.size != image.size {
+                return Err("color stream does not match the image size".to_string());
+            }
+        }
+
+        let hash = image.sip_hash();
+        let metadata = ImageMetadata {
+            size: image.size,
+            color_space: ImageColorspace::Rgb,
+            has_alpha: image.alpha.is_some(),
+            bits_per_component: BitsPerComponent::Eight,
+            icc: None,
+        };
+
+        Ok(Self(Arc::new(ImageRepr {
+            inner: Deferred::new(move || {
+                let alpha_channel = image.alpha.map(|a| a.data);
+
+                Ok(match image.color.filter {
+                    StreamFilter::Flate => Repr::Sampled(SampledRepr {
+                        color_channel: image.color.data,
+                        alpha_channel,
+                        bits_per_component: BitsPerComponent::Eight,
+                    }),
+                    StreamFilter::Dct => Repr::Jpeg(JpegRepr {
+                        data: image.color.data,
+                        alpha_channel,
+                        bits_per_component: BitsPerComponent::Eight,
+                        invert_cmyk: false,
+                    }),
+                })
+            }),
+            metadata,
+            sip: hash,
+            interpolate: false,
         })))
     }
 
@@ -441,34 +540,33 @@ impl Image {
                 .as_ref()
                 .map_err(|e| KrillaError::Image(self.clone(), location, e.clone()))?;
 
-            let alpha_mask = match repr {
-                Repr::Sampled(sampled) => sampled.alpha_channel.as_ref().map(|mask_data| {
-                    let soft_mask_id = soft_mask_id.unwrap();
-                    let mask_stream = FilterStreamBuilder::new_from_deflated(mask_data)
-                        .finish(&serialize_settings);
-                    let mut s_mask = chunk.image_xobject(soft_mask_id, mask_stream.encoded_data());
-                    mask_stream.write_filters(s_mask.deref_mut().deref_mut());
-                    s_mask.width(self.size().0 as i32);
-                    s_mask.height(self.size().1 as i32);
-                    s_mask.pair(
-                        Name(b"ColorSpace"),
-                        // Mask color space must be device gray -- see Table 145.
-                        DEVICE_GRAY.to_pdf_name(),
-                    );
+            let alpha_mask = repr.alpha_channel().map(|mask_data| {
+                let soft_mask_id = soft_mask_id.unwrap();
+                let mask_stream = FilterStreamBuilder::new_from_deflated(mask_data.as_ref())
+                    .finish(&serialize_settings);
+                let mut s_mask = chunk.image_xobject(soft_mask_id, mask_stream.encoded_data());
+                mask_stream.write_filters(s_mask.deref_mut().deref_mut());
+                s_mask.width(self.size().0 as i32);
+                s_mask.height(self.size().1 as i32);
+                s_mask.pair(
+                    Name(b"ColorSpace"),
+                    // Mask color space must be device gray -- see Table 145.
+                    DEVICE_GRAY.to_pdf_name(),
+                );
 
-                    if self.0.interpolate {
-                        s_mask.interpolate(true);
-                    }
+                if self.0.interpolate {
+                    s_mask.interpolate(true);
+                }
 
-                    s_mask.bits_per_component(repr.bits_per_component().as_u8() as i32);
-                    soft_mask_id
-                }),
-                Repr::Jpeg(_) => None,
-            };
+                s_mask.bits_per_component(repr.bits_per_component().as_u8() as i32);
+                soft_mask_id
+            });
 
             let filter_stream = match repr {
-                Repr::Sampled(s) => FilterStreamBuilder::new_from_deflated(&s.color_channel)
-                    .finish(&serialize_settings),
+                Repr::Sampled(s) => {
+                    FilterStreamBuilder::new_from_deflated(s.color_channel.as_ref())
+                        .finish(&serialize_settings)
+                }
                 Repr::Jpeg(j) => FilterStreamBuilder::new_from_jpeg_data(j.data.as_ref())
                     .finish(&serialize_settings),
             };
@@ -642,6 +740,7 @@ fn decode_jpeg(data: Data) -> Result<Repr, String> {
     ) {
         Ok(Repr::Jpeg(JpegRepr {
             data,
+            alpha_channel: None,
             bits_per_component: BitsPerComponent::Eight,
             invert_cmyk: matches!(input_color_space, ColorSpace::YCCK | ColorSpace::CMYK),
         }))
@@ -728,7 +827,7 @@ fn decode_webp(data: Data) -> Result<Repr, String> {
     }))
 }
 
-fn handle_u8_image(data: &[u8], cs: ColorSpace) -> (Vec<u8>, Option<Vec<u8>>, BitsPerComponent) {
+fn handle_u8_image(data: &[u8], cs: ColorSpace) -> (Data, Option<Data>, BitsPerComponent) {
     let mut alphas = if cs.has_alpha() {
         Vec::with_capacity(data.len() / cs.num_components())
     } else {
@@ -759,15 +858,15 @@ fn handle_u8_image(data: &[u8], cs: ColorSpace) -> (Vec<u8>, Option<Vec<u8>>, Bi
     };
 
     let alpha_channel = if !alphas.is_empty() && alphas.iter().any(|v| *v != 255) {
-        Some(deflate_encode(&alphas))
+        Some(deflate_encode(&alphas).into())
     } else {
         None
     };
 
-    (color_channel, alpha_channel, BitsPerComponent::Eight)
+    (color_channel.into(), alpha_channel, BitsPerComponent::Eight)
 }
 
-fn handle_u16_image(data: &[u8], cs: ColorSpace) -> (Vec<u8>, Option<Vec<u8>>, BitsPerComponent) {
+fn handle_u16_image(data: &[u8], cs: ColorSpace) -> (Data, Option<Data>, BitsPerComponent) {
     let mut alphas = if cs.has_alpha() {
         Vec::with_capacity(data.len() / cs.num_components())
     } else {
@@ -798,12 +897,16 @@ fn handle_u16_image(data: &[u8], cs: ColorSpace) -> (Vec<u8>, Option<Vec<u8>>, B
     };
 
     let encoded_mask = if !alphas.is_empty() {
-        Some(deflate_encode(&alphas))
+        Some(deflate_encode(&alphas).into())
     } else {
         None
     };
 
-    (encoded_image, encoded_mask, BitsPerComponent::Sixteen)
+    (
+        encoded_image.into(),
+        encoded_mask,
+        BitsPerComponent::Sixteen,
+    )
 }
 
 fn get_icc_profile_type(data: &[u8], color_space: ImageColorspace) -> Option<GenericICCProfile> {
