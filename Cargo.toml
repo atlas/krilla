@@ -35,7 +35,7 @@ krilla-macros = { path = "crates/krilla-macros" }
 oxipng = "10.1.0"
 parley = "0.8.0"
 paste = "1.0.15"
-pdf-writer = { version = "0.15.0" }
+pdf-writer = { git = "https://github.com/atlas/pdf-writer", rev = "af6c4b97a6c466c7490b5cdaf47a3be2b47bb364" }
 pretty_assertions = "1.4.1"
 proc-macro2 = "1.0.86"
 quote = "1.0.37"
@@ -57,3 +57,6 @@ yoke = { version = "0.8.0", features = ["derive"] }
 png = "0.18.1"
 zune-jpeg = "0.5.5"
  
+
+[patch.crates-io]
+pdf-writer = { git = "https://github.com/atlas/pdf-writer", rev = "af6c4b97a6c466c7490b5cdaf47a3be2b47bb364" }

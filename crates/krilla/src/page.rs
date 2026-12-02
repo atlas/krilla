@@ -553,7 +553,8 @@ impl Viewport {
 
 /// A geospatial measure, which maps points in a viewport to geographic coordinates.
 ///
-/// Numbers are written with single precision.
+/// Points are written as the shortest decimals that round-trip, rounded to
+/// at most ten fractional digits.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeoMeasure {
     /// The coordinate reference system of the map, as OGC well-known text.
@@ -587,10 +588,10 @@ impl GeoMeasure {
 
         dict.insert(Name(b"GPTS"))
             .array()
-            .items(self.gpts.iter().flatten().map(|n| *n as f32));
+            .items(self.gpts.iter().flatten().copied());
         dict.insert(Name(b"LPTS"))
             .array()
-            .items(self.lpts.iter().flatten().map(|n| *n as f32));
+            .items(self.lpts.iter().flatten().copied());
         dict.insert(Name(b"PDU"))
             .array()
             .items([Name(b"M"), Name(b"SQM"), Name(b"DEG")]);
